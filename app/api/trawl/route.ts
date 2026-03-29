@@ -1,5 +1,6 @@
-import { runTinyFish, parseJsonFromResult } from "@/lib/tinyfish";
-import { BrowserProfile } from "@tiny-fish/sdk";
+import { runTinyFish, parseJsonFromResult, autoBrowserProfile } from "@/lib/tinyfish";
+import { searchWeb } from "@/lib/search";
+import { quickScrape } from "@/lib/scrape";
 
 export const maxDuration = 300;
 
@@ -367,22 +368,10 @@ export async function POST(request: Request) {
         });
 
         let orgUrl: string | null = null;
-        let searchResultsRaw: Array<{ title: string; url: string; description?: string }> = [];
+        let searchResultsRaw: Array<{ title: string; url: string; description: string }> = [];
 
         try {
-          const searchResult = await runTinyFish({
-            url: `https://duckduckgo.com/?q=${encodeURIComponent(searchQuery)}`,
-            goal: `Look at the search results on this page. Return the top 8 organic search results as a JSON array: [{"title": "...", "url": "...", "description": "..."}]. Only return the JSON array, no other text.`,
-            browser_profile: BrowserProfile.LITE,
-          });
-          sessionCount++;
-
-          const parsed = parseJsonFromResult(searchResult.result);
-          if (Array.isArray(parsed)) {
-            searchResultsRaw = parsed as Array<{ title: string; url: string; description?: string }>;
-          } else if (parsed && typeof parsed === "object" && "results" in (parsed as Record<string, unknown>)) {
-            searchResultsRaw = (parsed as Record<string, unknown>).results as Array<{ title: string; url: string; description?: string }>;
-          }
+          searchResultsRaw = await searchWeb(searchQuery, 8);
 
           if (searchResultsRaw.length > 0) {
             orgUrl = searchResultsRaw[0].url;
@@ -412,8 +401,7 @@ export async function POST(request: Request) {
             contacts: [],
             stats: { total_found: 0, with_email: 0, pattern_generated: 0, total_sessions: sessionCount },
           });
-          controller.close();
-          return;
+          return; // finally block will close controller
         }
 
         // -- Call 2: Navigate to org site, find directory/staff page --
@@ -427,55 +415,65 @@ export async function POST(request: Request) {
         let directoryUrls: string[] = [];
 
         if (orgUrl) {
+          const dirKeywords = ["staff", "team", "directory", "faculty", "people", "contact", "about", "get-in-touch", criteria.target_role.toLowerCase()];
+
+          // Try fast HTTP scrape first, fall back to TinyFish
           try {
-            const siteResult = await runTinyFish({
-              url: orgUrl,
-              goal: `I'm looking for a staff directory, team page, employee listing, faculty page, or "our people" page on this website.
-
-Look for navigation links, footer links, or page content that leads to pages listing ${criteria.target_role}s or staff members.
-
-Return a JSON object: {
-  "directory_urls": ["full_url_1", "full_url_2"],
-  "description": "What kind of directory/listing was found"
-}
-
-Return the FULL absolute URLs. If no directory page is found, return the best alternative pages where staff may be listed. Only return JSON.`,
-              browser_profile: BrowserProfile.LITE,
+            const scrapeResult = await quickScrape(orgUrl);
+            directoryUrls = scrapeResult.contactPages.filter((url) => {
+              const lower = url.toLowerCase();
+              return dirKeywords.some((kw) => lower.includes(kw));
             });
-            sessionCount++;
-
-            const parsed = parseJsonFromResult(siteResult.result) as Record<string, unknown> | null;
-            if (parsed && Array.isArray(parsed.directory_urls)) {
-              directoryUrls = (parsed.directory_urls as string[]).filter((u) => typeof u === "string" && u.startsWith("http"));
-            }
-
-            // If no directory URLs found, use some search results as fallback
-            if (directoryUrls.length === 0) {
-              directoryUrls = searchResultsRaw
-                .filter((r) => {
-                  const lower = (r.title + " " + (r.description || "")).toLowerCase();
-                  return lower.includes("directory") || lower.includes("staff") || lower.includes("team") || lower.includes("faculty") || lower.includes("contact");
-                })
-                .map((r) => r.url)
-                .slice(0, 3);
-            }
-
-            sendEvent(controller, {
-              type: "phase",
-              phase: 2,
-              title: "Finding staff directory page",
-              status: "complete",
-              detail: `Found ${directoryUrls.length} potential directory page(s)`,
-            });
-          } catch (err) {
-            sendEvent(controller, {
-              type: "phase",
-              phase: 2,
-              title: "Finding staff directory page",
-              status: "error",
-              detail: err instanceof Error ? err.message : "Failed to find directory",
-            });
+          } catch {
+            // Fast scrape failed (PDF, bot-protected, etc.) — use TinyFish
           }
+
+          // Fall back to TinyFish if fast scrape didn't find directory links
+          if (directoryUrls.length === 0) {
+            try {
+              const siteResult = await runTinyFish(
+                {
+                  url: orgUrl,
+                  goal: `Find links to staff directory, team page, or employee listing. Return JSON: {"directory_urls": ["https://full-url/staff"]}. Up to 5 URLs. Return ONLY JSON.`,
+                  browser_profile: autoBrowserProfile(orgUrl),
+                },
+                undefined,
+                180_000
+              );
+              sessionCount++;
+
+              const parsed = parseJsonFromResult(siteResult.result) as Record<string, unknown> | null;
+              if (parsed && Array.isArray(parsed.directory_urls)) {
+                directoryUrls = (parsed.directory_urls as string[]).filter((u) => typeof u === "string" && u.startsWith("http"));
+              }
+            } catch {
+              // TinyFish also failed — fall through to search results
+            }
+          }
+
+          // Fall back to search results that look like directories
+          if (directoryUrls.length === 0) {
+            directoryUrls = searchResultsRaw
+              .filter((r) => {
+                const lower = (r.title + " " + (r.description || "")).toLowerCase();
+                return dirKeywords.some((kw) => lower.includes(kw));
+              })
+              .map((r) => r.url)
+              .slice(0, 3);
+          }
+
+          // Last resort: use the org URL itself
+          if (directoryUrls.length === 0) {
+            directoryUrls = [orgUrl];
+          }
+
+          sendEvent(controller, {
+            type: "phase",
+            phase: 2,
+            title: "Finding staff directory page",
+            status: "complete",
+            detail: `Found ${directoryUrls.length} potential directory page(s)`,
+          });
         }
 
         // If still no directory URLs, use search results directly
@@ -483,156 +481,132 @@ Return the FULL absolute URLs. If no directory page is found, return the best al
           directoryUrls = searchResultsRaw.map((r) => r.url).slice(0, 3);
         }
 
-        // -- Call 3: Extract list of target pages from directory --
+        // ═══════════════════════════════════════════════════════════════════
+        // PHASE 3+4: Fast scrape ALL URLs first, then TinyFish for gaps
+        // ═══════════════════════════════════════════════════════════════════
+
+        // Build list of all URLs to scrape: directory URLs + search results
+        const allUrls = [...new Set([...directoryUrls, ...searchResultsRaw.map((r) => r.url)])].slice(0, 10);
+
         sendEvent(controller, {
           type: "phase",
           phase: 3,
-          title: "Extracting target pages from directory",
+          title: "Fast scanning all pages",
           status: "running",
+          detail: `Scanning ${allUrls.length} pages via HTTP...`,
         });
 
-        const targets: Target[] = [];
-        const directoryUrl = directoryUrls[0];
-
-        if (directoryUrl) {
+        // Fast scrape all URLs in parallel
+        const scrapePromises = allUrls.map(async (url, i) => {
+          sendEvent(controller, { type: "session", id: i, url, status: "running" });
           try {
-            const directoryResult = await runTinyFish({
-              url: directoryUrl,
-              goal: `This should be a directory or listing page. I need to find ${criteria.target_role}s${criteria.organization ? ` at ${criteria.organization}` : ""}.
+            const result = await quickScrape(url);
 
-Extract a list of people/profile links from this page. For each person found, provide their name and profile/detail URL if available.
-
-Return as JSON: {
-  "people": [
-    {"name": "Full Name", "url": "https://...", "role": "Their title or role if shown"},
-    ...
-  ],
-  "total_listed": <number of people visible on this page>,
-  "has_pagination": <true/false>
-}
-
-Return up to 30 people. Only return JSON.`,
-              browser_profile: BrowserProfile.LITE,
-            });
-            sessionCount++;
-
-            const parsed = parseJsonFromResult(directoryResult.result) as Record<string, unknown> | null;
-            if (parsed && Array.isArray(parsed.people)) {
-              for (const person of parsed.people as Array<{ name?: string; url?: string; role?: string }>) {
-                if (person.name) {
-                  targets.push({
-                    url: person.url && person.url.startsWith("http") ? person.url : directoryUrl,
-                    name: person.name,
-                  });
-                  // Also add to contacts immediately with whatever info we have
-                  if (!contacts.some((c) => c.name.toLowerCase() === person.name!.toLowerCase())) {
-                    contacts.push({
-                      name: person.name,
-                      email: null,
-                      role: person.role || criteria.target_role,
-                      org: criteria.organization,
-                      confidence: 0.5,
-                      source: directoryUrl,
-                    });
-                  }
-                }
+            // Extract emails and emit as contacts
+            for (const email of result.emails) {
+              if (!contacts.some((c) => c.email === email)) {
+                const contact: Contact = {
+                  name: "Unknown",
+                  email,
+                  role: criteria.target_role,
+                  org: criteria.organization,
+                  confidence: 0.7,
+                  source: url,
+                };
+                contacts.push(contact);
+                sendEvent(controller, {
+                  type: "contact",
+                  name: contact.name,
+                  email: contact.email,
+                  role: contact.role,
+                  org: contact.org,
+                  confidence: contact.confidence,
+                  source: url,
+                });
               }
             }
 
-            sendEvent(controller, {
-              type: "phase",
-              phase: 3,
-              title: "Extracting target pages from directory",
-              status: "complete",
-              detail: `Found ${targets.length} target(s)`,
-            });
-          } catch (err) {
-            sendEvent(controller, {
-              type: "phase",
-              phase: 3,
-              title: "Extracting target pages from directory",
-              status: "error",
-              detail: err instanceof Error ? err.message : "Failed to extract targets",
-            });
+            sendEvent(controller, { type: "session", id: i, url, status: "complete", detail: `Found ${result.emails.length} email(s)` });
+            return { url, emails: result.emails, contactPages: result.contactPages };
+          } catch {
+            sendEvent(controller, { type: "session", id: i, url, status: "error", detail: "Needs browser agent" });
+            return { url, emails: [], contactPages: [], needsTinyFish: true };
           }
-        }
+        });
 
-        sendEvent(controller, { type: "targets", targets: targets.slice(0, 10) });
+        const scrapeResults = await Promise.all(scrapePromises);
+        const emailsFoundFast = contacts.filter((c) => c.email).length;
 
-        // ═══════════════════════════════════════════════════════════════════
-        // PHASE 4: Parallel Extraction (fan out up to 10 TinyFish calls)
-        // ═══════════════════════════════════════════════════════════════════
+        sendEvent(controller, {
+          type: "phase",
+          phase: 3,
+          title: "Fast scanning all pages",
+          status: "complete",
+          detail: `Found ${emailsFoundFast} email(s) from fast scan`,
+        });
 
-        // Determine which URLs to visit in parallel
-        // Use unique target URLs (deduplicated) up to 10
-        const uniqueTargetUrls = new Map<string, Target>();
-        for (const t of targets) {
-          if (!uniqueTargetUrls.has(t.url)) {
-            uniqueTargetUrls.set(t.url, t);
-          }
-        }
-
-        // Also add remaining directory URLs if we have room
-        const targetPages = [...uniqueTargetUrls.values()].slice(0, 10);
-        if (targetPages.length < 10) {
-          for (const dirUrl of directoryUrls.slice(1)) {
-            if (targetPages.length >= 10) break;
-            if (!uniqueTargetUrls.has(dirUrl)) {
-              targetPages.push({ url: dirUrl, name: "Directory page" });
-            }
-          }
-        }
-
-        if (targetPages.length > 0) {
-          // Emit initial session status for all
-          for (let i = 0; i < targetPages.length; i++) {
-            sendEvent(controller, {
-              type: "session",
-              id: i,
-              url: targetPages[i].url,
-              status: "running",
-            });
-          }
-
-          const isSocialMedia = (url: string) =>
-            /linkedin\.com|facebook\.com|twitter\.com|x\.com|instagram\.com/i.test(url);
-
-          const extractionPromises = targetPages.map(async (target, i) => {
+        // Also scrape any contact pages found
+        const contactPageUrls = [...new Set(scrapeResults.flatMap((r) => r.contactPages))].slice(0, 5);
+        if (contactPageUrls.length > 0) {
+          const contactScrapes = contactPageUrls.map(async (url) => {
             try {
-              const names = targets
-                .filter((t) => t.url === target.url)
-                .map((t) => t.name);
+              const result = await quickScrape(url);
+              for (const email of result.emails) {
+                if (!contacts.some((c) => c.email === email)) {
+                  const contact: Contact = {
+                    name: "Unknown",
+                    email,
+                    role: criteria.target_role,
+                    org: criteria.organization,
+                    confidence: 0.75,
+                    source: url,
+                  };
+                  contacts.push(contact);
+                  sendEvent(controller, {
+                    type: "contact",
+                    name: contact.name,
+                    email,
+                    role: contact.role,
+                    org: contact.org,
+                    confidence: 0.75,
+                    source: url,
+                  });
+                }
+              }
+            } catch { /* skip */ }
+          });
+          await Promise.all(contactScrapes);
+        }
 
-              const namesContext = names.length > 0
-                ? `I'm specifically looking for info about: ${names.join(", ")}.`
-                : "";
+        sendEvent(controller, { type: "targets", targets: allUrls.map((url) => ({ url, name: new URL(url).hostname })).slice(0, 10) });
 
-              const response = await runTinyFish({
-                url: target.url,
-                goal: `Extract contact information for people on this page. ${namesContext}
+        // TinyFish deep dive for URLs that failed fast scrape (bot-protected, JS-rendered)
+        const failedUrls = scrapeResults.filter((r) => "needsTinyFish" in r && r.needsTinyFish).map((r) => r.url);
+        const needsMore = contacts.filter((c) => c.email).length < criteria.quantity;
 
-For each person found, extract:
-- Full name
-- Email address (look for mailto: links, text with @, or obfuscated emails like "name [at] domain [dot] com")
-- Job title/role
-- Phone number (if available)
-- Department (if available)
+        if (failedUrls.length > 0 && needsMore) {
+          sendEvent(controller, {
+            type: "phase",
+            phase: 4,
+            title: "Deep scan with browser agents",
+            status: "running",
+            detail: `TinyFish scanning ${failedUrls.length} protected site(s)...`,
+          });
 
-Return as JSON: {
-  "contacts": [
-    {"name": "Full Name", "email": "email@example.com", "role": "Job Title", "phone": "...", "department": "..."},
-    ...
-  ]
-}
-
-Be thorough — check the page source, mailto links, and any expandable sections. Only return JSON.`,
-                browser_profile: isSocialMedia(target.url) ? BrowserProfile.STEALTH : BrowserProfile.LITE,
-              });
+          const tfPromises = failedUrls.slice(0, 5).map(async (url, i) => {
+            try {
+              const response = await runTinyFish(
+                {
+                  url,
+                  goal: `Find email addresses and contact names on this page. Return JSON: {"contacts": [{"name": "Full Name", "email": "user@domain.com", "role": "Title"}]}. Return ONLY JSON.`,
+                  browser_profile: autoBrowserProfile(url),
+                },
+                undefined,
+                120_000
+              );
               sessionCount++;
 
               const parsed = parseJsonFromResult(response.result) as Record<string, unknown> | null;
-              const foundContacts: Contact[] = [];
-
               if (parsed && Array.isArray(parsed.contacts)) {
                 for (const entry of parsed.contacts as Array<{ name?: string; email?: string; role?: string }>) {
                   if (!entry.name) continue;
@@ -642,20 +616,15 @@ Be thorough — check the page source, mailto links, and any expandable sections
                     role: entry.role || criteria.target_role,
                     org: criteria.organization,
                     confidence: entry.email ? 0.85 : 0.5,
-                    source: target.url,
+                    source: url,
                   };
 
-                  // Merge with existing contact if we already have them from the directory
                   const existing = contacts.find((c) => c.name.toLowerCase() === contact.name.toLowerCase());
                   if (existing) {
                     if (contact.email && !existing.email) existing.email = contact.email;
-                    if (contact.role && existing.role === criteria.target_role) existing.role = contact.role;
                     if (contact.email) existing.confidence = Math.max(existing.confidence, contact.confidence);
-                    existing.source = target.url;
-                    foundContacts.push(existing);
                   } else {
                     contacts.push(contact);
-                    foundContacts.push(contact);
                   }
 
                   sendEvent(controller, {
@@ -665,81 +634,26 @@ Be thorough — check the page source, mailto links, and any expandable sections
                     role: contact.role,
                     org: contact.org,
                     confidence: contact.confidence,
-                    source: contact.source,
+                    source: url,
                   });
                 }
               }
 
-              // Also try to extract emails from raw result text
-              if (response.result) {
-                const raw = JSON.stringify(response.result);
-                const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
-                const rawEmails = [...new Set(raw.match(emailRegex) || [])].filter(
-                  (e) =>
-                    !e.endsWith(".png") && !e.endsWith(".jpg") && !e.endsWith(".gif") &&
-                    !e.includes("example.com") && !e.includes("sentry") && !e.includes("webpack")
-                );
-
-                for (const email of rawEmails) {
-                  // Check if any existing contact is missing an email and this matches
-                  const contactWithoutEmail = contacts.find(
-                    (c) => !c.email && c.source === target.url
-                  );
-                  if (contactWithoutEmail) {
-                    contactWithoutEmail.email = email;
-                    contactWithoutEmail.confidence = 0.7;
-                    sendEvent(controller, {
-                      type: "contact",
-                      name: contactWithoutEmail.name,
-                      email,
-                      role: contactWithoutEmail.role,
-                      org: contactWithoutEmail.org,
-                      confidence: 0.7,
-                      source: target.url,
-                    });
-                  } else if (!contacts.some((c) => c.email === email)) {
-                    // New email found that doesn't match any known contact
-                    const newContact: Contact = {
-                      name: "Unknown",
-                      email,
-                      role: criteria.target_role,
-                      org: criteria.organization,
-                      confidence: 0.5,
-                      source: target.url,
-                    };
-                    contacts.push(newContact);
-                    sendEvent(controller, {
-                      type: "contact",
-                      name: newContact.name,
-                      email,
-                      role: newContact.role,
-                      org: newContact.org,
-                      confidence: 0.5,
-                      source: target.url,
-                    });
-                  }
-                }
-              }
-
-              sendEvent(controller, {
-                type: "session",
-                id: i,
-                url: target.url,
-                status: "complete",
-                detail: `Extracted ${foundContacts.length} contact(s)`,
-              });
+              sendEvent(controller, { type: "session", id: 100 + i, url, status: "complete" });
             } catch (err) {
-              sendEvent(controller, {
-                type: "session",
-                id: i,
-                url: target.url,
-                status: "error",
-                detail: err instanceof Error ? err.message : "Extraction failed",
-              });
+              sendEvent(controller, { type: "session", id: 100 + i, url, status: "error", detail: err instanceof Error ? err.message : "Failed" });
             }
           });
 
-          await Promise.allSettled(extractionPromises);
+          await Promise.allSettled(tfPromises);
+
+          sendEvent(controller, {
+            type: "phase",
+            phase: 4,
+            title: "Deep scan with browser agents",
+            status: "complete",
+            detail: `TinyFish scan complete`,
+          });
         }
 
         // ═══════════════════════════════════════════════════════════════════

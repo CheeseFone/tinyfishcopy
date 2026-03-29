@@ -455,7 +455,8 @@ export default function TrawlPage() {
             ) : (
               <button
                 onClick={handleStart}
-                disabled={!query.trim()}
+                disabled={!mounted || !query.trim()}
+                suppressHydrationWarning
                 className="px-6 py-3 rounded-xl text-sm font-semibold text-white transition-all hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 flex-shrink-0"
                 style={{ background: "var(--accent)" }}
               >

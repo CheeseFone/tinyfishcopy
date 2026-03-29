@@ -38,6 +38,8 @@ async function runJob(
     const decoder = new TextDecoder();
     let buffer = "";
 
+    let gotTerminal = false;
+
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -61,9 +63,11 @@ async function runJob(
             dispatch({ type: "ADD_FINDING", id: jobId, finding: event as Finding });
           }
           if (event.type === "result") {
+            gotTerminal = true;
             dispatch({ type: "COMPLETE_JOB", id: jobId, result: event as Result });
           }
           if (event.type === "error") {
+            gotTerminal = true;
             dispatch({ type: "ERROR_JOB", id: jobId, error: event.message });
           }
         } catch {
@@ -72,7 +76,25 @@ async function runJob(
       }
     }
 
-    // If stream ended without a result/error event, mark complete
+    // Process any remaining data in the buffer
+    if (buffer.startsWith("data: ")) {
+      try {
+        const event = JSON.parse(buffer.slice(6).trim());
+        if (event.type === "result") {
+          gotTerminal = true;
+          dispatch({ type: "COMPLETE_JOB", id: jobId, result: event as Result });
+        }
+        if (event.type === "error") {
+          gotTerminal = true;
+          dispatch({ type: "ERROR_JOB", id: jobId, error: event.message });
+        }
+      } catch { /* ignore */ }
+    }
+
+    // If stream ended without a result/error event, mark as error
+    if (!gotTerminal) {
+      dispatch({ type: "ERROR_JOB", id: jobId, error: "Stream ended unexpectedly without results" });
+    }
   } catch (err) {
     if (err instanceof Error && err.name !== "AbortError") {
       dispatch({ type: "ERROR_JOB", id: jobId, error: err.message });

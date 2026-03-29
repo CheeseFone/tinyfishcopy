@@ -1,5 +1,6 @@
-import { runTinyFish, parseJsonFromResult } from "@/lib/tinyfish";
-import { BrowserProfile } from "@tiny-fish/sdk";
+import { runTinyFish, parseJsonFromResult, autoBrowserProfile } from "@/lib/tinyfish";
+import { searchWeb, type SearchResult } from "@/lib/search";
+import { quickScrape, extractEmails, isGenericEmail, scoreEmail } from "@/lib/scrape";
 
 export const maxDuration = 300;
 
@@ -37,38 +38,6 @@ function sendEvent(controller: ReadableStreamDefaultController, event: Discovery
   controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
 }
 
-function extractEmails(text: string): string[] {
-  const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
-  const matches = text.match(emailRegex) || [];
-  return [...new Set(matches)].filter(
-    (e) =>
-      !e.endsWith(".png") &&
-      !e.endsWith(".jpg") &&
-      !e.endsWith(".gif") &&
-      !e.endsWith(".svg") &&
-      !e.includes("example.com") &&
-      !e.includes("sentry.io") &&
-      !e.includes("webpack")
-  );
-}
-
-function scoreEmail(email: string, sourceReliability: number): number {
-  let score = sourceReliability;
-  if (/^(info|contact|hello|support|admin|sales|team)@/i.test(email)) score -= 0.3;
-  if (email.includes("noreply") || email.includes("no-reply")) score -= 0.4;
-  return Math.max(0.1, Math.min(1.0, score));
-}
-
-function isGenericEmail(email: string): boolean {
-  return /^(info|contact|hello|support|admin|sales|team|noreply|no-reply)@/i.test(email);
-}
-
-interface SearchResult {
-  title: string;
-  url: string;
-  description: string;
-}
-
 export async function POST(request: Request) {
   const { query } = await request.json();
 
@@ -84,10 +53,8 @@ export async function POST(request: Request) {
 
       const emitStep = (title: string, description: string, status: "running" | "complete" | "error", data?: unknown) => {
         if (status === "running") stepCount++;
-        const step = status === "running" ? stepCount : stepCount;
-        sendEvent(controller, { type: "step", step, title, description, status, data });
-        if (status !== "running") return;
-        reasoning.push(description);
+        sendEvent(controller, { type: "step", step: stepCount, title, description, status, data });
+        if (status === "running") reasoning.push(description);
       };
 
       const addFinding = (email: string, source: string, reliability: number, opts?: { name?: string; title?: string; context?: string }) => {
@@ -105,24 +72,40 @@ export async function POST(request: Request) {
         sendEvent(controller, finding);
       };
 
+      const makeProgress = (stepTitle: string) => (purpose: string) => {
+        sendEvent(controller, {
+          type: "step",
+          step: stepCount,
+          title: stepTitle,
+          description: `Agent: ${purpose}`,
+          status: "running",
+        });
+      };
+
       try {
-        // ── Step 1: Web Search (must be first) ──
+        // ═══════════════════════════════════════════════════════════════════
+        // LAYER 0: Web Search (fast HTTP, ~1-2s)
+        // ═══════════════════════════════════════════════════════════════════
         emitStep("Searching the web", `Searching for "${query}"...`, "running");
 
         let searchResults: SearchResult[] = [];
         try {
-          const searchResponse = await runTinyFish({
-            url: `https://duckduckgo.com/?q=${encodeURIComponent(query + " contact email")}`,
-            goal: `Look at the search results on this page. Return the top 5 organic search results as a JSON array: [{"title": "...", "url": "...", "description": "..."}]. Only return the JSON array.`,
-            browser_profile: BrowserProfile.LITE,
-          });
+          // Search for the query as-is first (finds actual business website)
+          // then also search with "email" to find contact-specific pages
+          const [mainResults, emailResults] = await Promise.all([
+            searchWeb(query, 5).catch(() => [] as SearchResult[]),
+            searchWeb(query + " email", 3).catch(() => [] as SearchResult[]),
+          ]);
 
-          const parsed = parseJsonFromResult(searchResponse.result);
-          if (Array.isArray(parsed)) {
-            searchResults = parsed as SearchResult[];
-          } else if (parsed && typeof parsed === "object" && "results" in (parsed as Record<string, unknown>)) {
-            searchResults = (parsed as Record<string, unknown>).results as SearchResult[];
+          // Merge and deduplicate, preferring main results
+          const seen = new Set<string>();
+          for (const r of [...mainResults, ...emailResults]) {
+            if (!seen.has(r.url)) {
+              seen.add(r.url);
+              searchResults.push(r);
+            }
           }
+          searchResults = searchResults.slice(0, 6);
 
           emitStep("Searching the web", `Found ${searchResults.length} results`, "complete",
             searchResults.map((r) => ({ title: r.title, url: r.url }))
@@ -131,180 +114,167 @@ export async function POST(request: Request) {
           emitStep("Searching the web", `Search failed: ${err instanceof Error ? err.message : "Unknown error"}`, "error");
         }
 
-        // Fallback to Bing if DuckDuckGo fails
-        if (searchResults.length === 0) {
-          emitStep("Retrying search", "Trying Bing as fallback...", "running");
-          try {
-            const retryResponse = await runTinyFish({
-              url: `https://www.bing.com/search?q=${encodeURIComponent(query + " contact email")}`,
-              goal: `Look at the search results. Return the top 5 organic results as JSON array: [{"title": "...", "url": "...", "description": "..."}]. Only return the JSON array.`,
-              browser_profile: BrowserProfile.STEALTH,
-            });
-            const parsed = parseJsonFromResult(retryResponse.result);
-            if (Array.isArray(parsed)) searchResults = parsed as SearchResult[];
-            emitStep("Retrying search", `Found ${searchResults.length} results on retry`, "complete");
-          } catch {
-            emitStep("Retrying search", "Retry also failed", "error");
-          }
-        }
-
         if (searchResults.length === 0) {
           sendEvent(controller, { type: "result", findings: [], query, totalSteps: stepCount, reasoning });
-          controller.close();
           return;
         }
 
-        // ── Step 2: Fan out — scan top 3 sites IN PARALLEL ──
-        const sitesToScan = searchResults.slice(0, 3);
-        for (const site of sitesToScan) {
-          emitStep(`Scanning ${new URL(site.url).hostname}`, `Navigating to ${site.url}...`, "running");
-        }
+        // ═══════════════════════════════════════════════════════════════════
+        // LAYER 1: Fast scrape via HTTP fetch (~2-5s per site)
+        // Most emails are findable from raw HTML — no browser needed.
+        // ═══════════════════════════════════════════════════════════════════
+        // Prioritize: actual business websites first, then third-party listings
+        const thirdParty = ["tripadvisor", "yelp.com", "yellowpages", "bbb.org", "rocketreach", "contactout", "pissedconsumer", "facebook.com", "linkedin.com"];
+        const sorted = [...searchResults].sort((a, b) => {
+          const aIsThirdParty = thirdParty.some((d) => a.url.includes(d));
+          const bIsThirdParty = thirdParty.some((d) => b.url.includes(d));
+          if (aIsThirdParty && !bIsThirdParty) return 1;
+          if (!aIsThirdParty && bIsThirdParty) return -1;
+          return 0;
+        });
+        const sitesToScan = sorted.slice(0, 5);
+        emitStep("Fast scanning sites", `Scanning ${sitesToScan.length} sites via HTTP...`, "running");
 
-        const scanPromises = sitesToScan.map(async (site, i) => {
+        let allContactPages: string[] = [];
+        let allSocialLinks: string[] = [];
+
+        const scrapePromises = sitesToScan.map(async (site, i) => {
           try {
-            const response = await runTinyFish({
-              url: site.url,
-              goal: `Find all contact information on this website. Look for:
-1. Email addresses (mailto: links, text with @ symbols)
-2. Links to Contact, About, Team pages (return full URLs)
-3. Social media profile links (Facebook, Twitter/X, LinkedIn, Instagram)
-4. Names and titles of people (owners, founders, managers)
+            const result = await quickScrape(site.url);
 
-Return as JSON: {
-  "emails": [{"email": "...", "context": "where found"}],
-  "contact_pages": ["full_url1"],
-  "social_links": ["full_url1"],
-  "people": [{"name": "...", "title": "..."}]
-}
-Only return JSON.`,
-              browser_profile: BrowserProfile.LITE,
-            });
-
-            const parsed = parseJsonFromResult(response.result) as Record<string, unknown> | null;
-            const result = {
-              url: site.url,
-              title: site.title,
-              emails: [] as string[],
-              contactPages: [] as string[],
-              socialLinks: [] as string[],
-              people: [] as Array<{ name: string; title?: string }>,
-              isPrimary: i === 0,
-            };
-
-            if (parsed) {
-              if (Array.isArray(parsed.emails)) {
-                result.emails = parsed.emails.map((e: { email?: string } | string) =>
-                  typeof e === "string" ? e : e.email || ""
-                ).filter(Boolean);
-              }
-              if (Array.isArray(parsed.contact_pages)) result.contactPages = parsed.contact_pages as string[];
-              if (Array.isArray(parsed.social_links)) result.socialLinks = parsed.social_links as string[];
-              if (Array.isArray(parsed.people)) result.people = parsed.people as Array<{ name: string; title?: string }>;
-            }
-
-            // Also extract from raw result text
-            if (response.result) {
-              const raw = extractEmails(JSON.stringify(response.result));
-              result.emails = [...new Set([...result.emails, ...raw])];
-            }
-
-            emitStep(`Scanning ${new URL(site.url).hostname}`,
-              `Found ${result.emails.length} email(s), ${result.people.length} name(s)`, "complete",
-              { emails: result.emails, people: result.people }
-            );
-
-            // Emit findings immediately
             for (const email of result.emails) {
-              const reliability = result.isPrimary ? 0.8 : 0.65;
-              const person = !isGenericEmail(email) && result.people.length > 0 ? result.people[0] : undefined;
+              const reliability = i === 0 ? 0.8 : 0.65;
               addFinding(email, site.url, reliability, {
-                name: person?.name,
-                title: person?.title,
-                context: result.isPrimary ? "Found on primary website" : `Found on ${site.title}`,
+                context: i === 0 ? "Found on primary website" : `Found on ${site.title || new URL(site.url).hostname}`,
               });
             }
 
+            allContactPages.push(...result.contactPages);
+            allSocialLinks.push(...result.socialLinks);
+
             return result;
-          } catch (err) {
-            emitStep(`Scanning ${new URL(site.url).hostname}`,
-              `Failed: ${err instanceof Error ? err.message : "Unknown"}`, "error");
+          } catch {
             return null;
           }
         });
 
-        const scanResults = await Promise.all(scanPromises);
-        const primaryResult = scanResults[0];
+        const scrapeResults = await Promise.all(scrapePromises);
+        const successfulScrapes = scrapeResults.filter(Boolean).length;
+        emitStep("Fast scanning sites",
+          `Scanned ${successfulScrapes}/${sitesToScan.length} sites — found ${findings.length} email(s)`, "complete",
+          { emails: findings.map((f) => f.email), contactPages: allContactPages.slice(0, 3) }
+        );
 
-        // ── Step 3: Deep dive — contact pages + social media IN PARALLEL ──
+        // ═══════════════════════════════════════════════════════════════════
+        // LAYER 1.5: Fast scrape contact pages found in Layer 1 (~2-5s)
+        // ═══════════════════════════════════════════════════════════════════
         const hasPersonalEmail = findings.some((f) => f.confidence > 0.6 && !isGenericEmail(f.email));
 
-        if (!hasPersonalEmail && primaryResult) {
+        if (!hasPersonalEmail && allContactPages.length > 0) {
+          const contactUrls = [...new Set(allContactPages)].slice(0, 2);
+          emitStep("Checking contact pages", `Found ${contactUrls.length} contact page(s)...`, "running");
+
+          const contactPromises = contactUrls.map(async (url) => {
+            try {
+              const result = await quickScrape(url);
+              for (const email of result.emails) {
+                addFinding(email, url, 0.85, { context: "Found on contact page" });
+              }
+              // Pick up any deeper contact/social links
+              allSocialLinks.push(...result.socialLinks);
+              return result;
+            } catch {
+              return null;
+            }
+          });
+
+          await Promise.all(contactPromises);
+          emitStep("Checking contact pages", `${findings.length} email(s) after contact pages`, "complete");
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // LAYER 2: TinyFish deep dive (only if Layer 1 didn't find enough)
+        // Used for JS-rendered pages, social media, popup-gated content.
+        // ═══════════════════════════════════════════════════════════════════
+        const hasGoodEmail = findings.some((f) => !isGenericEmail(f.email) && f.confidence > 0.5);
+
+        if (!hasGoodEmail) {
           const deepDivePromises: Promise<void>[] = [];
+          const deepDiveDomains = new Set<string>(); // prevent duplicate TinyFish calls to same domain
 
-          // Contact page scan
-          if (primaryResult.contactPages.length > 0) {
-            const contactUrl = primaryResult.contactPages[0];
-            const fullUrl = contactUrl.startsWith("http") ? contactUrl : `${primaryResult.url}${contactUrl}`;
+          // Pick the best URL for TinyFish deep dive — prefer the actual business site
+          // over third-party listings (Yelp, Facebook, etc.)
+          const thirdPartyDomains = ["facebook.com", "yelp.com", "tripadvisor", "yellowpages", "bbb.org", "rocketreach.co", "contactout.com", "linkedin.com", "pissedconsumer.com"];
+          const primaryUrl = searchResults.find(
+            (r) => !thirdPartyDomains.some((d) => r.url.includes(d))
+          )?.url ?? searchResults[0].url;
 
-            emitStep("Deep dive: contact page", `Checking ${fullUrl}...`, "running");
-            deepDivePromises.push(
-              runTinyFish({
-                url: fullUrl,
-                goal: `Find all email addresses and names of people on this page. Look for personal emails, staff listings, owner info.
-Return as JSON: { "emails": [{"email": "...", "name": "...", "title": "...", "context": "..."}] }
-Only return JSON.`,
-                browser_profile: BrowserProfile.LITE,
-              }).then((response) => {
-                const parsed = parseJsonFromResult(response.result) as Record<string, unknown> | null;
-                if (parsed && Array.isArray(parsed.emails)) {
-                  for (const entry of parsed.emails) {
-                    const e = entry as { email?: string; name?: string; title?: string; context?: string };
-                    if (e.email) addFinding(e.email, fullUrl, 0.85, { name: e.name, title: e.title, context: e.context || "Found on contact page" });
-                  }
+          const primaryHost = new URL(primaryUrl).hostname;
+          deepDiveDomains.add(primaryHost);
+
+          emitStep("Deep scan with browser agent", `TinyFish navigating ${primaryHost}...`, "running");
+          deepDivePromises.push(
+            runTinyFish(
+              {
+                url: primaryUrl,
+                goal: `Find email addresses on this page. Return JSON: {"emails": ["email@example.com"]}`,
+                browser_profile: autoBrowserProfile(primaryUrl),
+              },
+              makeProgress("Deep scan with browser agent"),
+              180_000
+            ).then((response) => {
+              const parsed = parseJsonFromResult(response.result) as Record<string, unknown> | null;
+              if (parsed && Array.isArray(parsed.emails)) {
+                for (const email of parsed.emails) {
+                  const emailStr = typeof email === "string" ? email : (email as { email?: string }).email || "";
+                  if (emailStr) addFinding(emailStr, primaryUrl, 0.8, { context: "Found by browser agent" });
                 }
-                if (response.result) {
-                  for (const email of extractEmails(JSON.stringify(response.result))) {
-                    addFinding(email, fullUrl, 0.8, { context: "Extracted from contact page" });
-                  }
+              }
+              if (response.result) {
+                for (const email of extractEmails(JSON.stringify(response.result))) {
+                  addFinding(email, primaryUrl, 0.7, { context: "Extracted by browser agent" });
                 }
-                emitStep("Deep dive: contact page", `Done — ${findings.length} total emails`, "complete");
-              }).catch((err) => {
-                emitStep("Deep dive: contact page", `Failed: ${err instanceof Error ? err.message : "Unknown"}`, "error");
-              })
-            );
-          }
+              }
+              emitStep("Deep scan with browser agent", `Done — ${findings.length} total emails`, "complete");
+            }).catch((err) => {
+              emitStep("Deep scan with browser agent", `Failed: ${err instanceof Error ? err.message : "Unknown"}`, "error");
+            })
+          );
 
-          // Social media scan
-          if (primaryResult.socialLinks.length > 0) {
-            const socialUrl = primaryResult.socialLinks[0];
-            emitStep("Deep dive: social media", `Checking ${socialUrl}...`, "running");
-            deepDivePromises.push(
-              runTinyFish({
-                url: socialUrl,
-                goal: `Find email addresses or contact info in the bio, about section, or info section.
-Return as JSON: { "emails": ["email1"], "website_links": ["url1"] }
-Only return JSON.`,
-                browser_profile: BrowserProfile.STEALTH,
-              }).then((response) => {
-                const parsed = parseJsonFromResult(response.result) as Record<string, unknown> | null;
-                if (parsed && Array.isArray(parsed.emails)) {
-                  for (const email of parsed.emails) {
-                    const emailStr = typeof email === "string" ? email : (email as { email?: string }).email || "";
-                    if (emailStr) {
-                      const person = primaryResult.people.length > 0 ? primaryResult.people[0] : undefined;
-                      addFinding(emailStr, socialUrl, 0.8, {
-                        name: person?.name,
-                        title: person?.title,
-                        context: "Found on social media profile",
-                      });
+          // Try social media with TinyFish — but only if it's a different domain
+          if (allSocialLinks.length > 0) {
+            const socialUrl = allSocialLinks.find((u) => {
+              try { return !deepDiveDomains.has(new URL(u).hostname); } catch { return false; }
+            });
+
+            if (socialUrl) {
+              const socialHost = new URL(socialUrl).hostname;
+              deepDiveDomains.add(socialHost);
+
+              emitStep("Checking social media", `Agent navigating ${socialHost}...`, "running");
+              deepDivePromises.push(
+                runTinyFish(
+                  {
+                    url: socialUrl,
+                    goal: `Find email addresses in the bio or about section. Return JSON: {"emails": ["email@example.com"]}`,
+                    browser_profile: autoBrowserProfile(socialUrl),
+                  },
+                  makeProgress("Checking social media"),
+                  180_000
+                ).then((response) => {
+                  const parsed = parseJsonFromResult(response.result) as Record<string, unknown> | null;
+                  if (parsed && Array.isArray(parsed.emails)) {
+                    for (const email of parsed.emails) {
+                      const emailStr = typeof email === "string" ? email : (email as { email?: string }).email || "";
+                      if (emailStr) addFinding(emailStr, socialUrl, 0.8, { context: "Found on social media profile" });
                     }
                   }
-                }
-                emitStep("Deep dive: social media", `Done — ${findings.length} total emails`, "complete");
-              }).catch((err) => {
-                emitStep("Deep dive: social media", `Failed: ${err instanceof Error ? err.message : "Unknown"}`, "error");
-              })
-            );
+                  emitStep("Checking social media", `Done — ${findings.length} total emails`, "complete");
+                }).catch((err) => {
+                  emitStep("Checking social media", `Failed: ${err instanceof Error ? err.message : "Unknown"}`, "error");
+                })
+              );
+            }
           }
 
           if (deepDivePromises.length > 0) {
@@ -312,7 +282,9 @@ Only return JSON.`,
           }
         }
 
-        // ── Final: compile results ──
+        // ═══════════════════════════════════════════════════════════════════
+        // FINAL: Compile results
+        // ═══════════════════════════════════════════════════════════════════
         findings.sort((a, b) => b.confidence - a.confidence);
 
         sendEvent(controller, {
